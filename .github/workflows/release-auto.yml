@@ -1,0 +1,182 @@
+name: Release automática y rebuild CVE
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        required: false
+        default: scheduled
+      dry_run:
+        type: boolean
+        required: false
+        default: false
+      image_repo:
+        type: string
+        required: false
+        default: ""
+      app_client_id:
+        type: string
+        required: true
+      trivy_version:
+        type: string
+        required: false
+        default: v0.77.0
+    secrets:
+      KAICORP_RELEASE_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  prepare-or-rebuild:
+    name: Prepare release (${{ inputs.mode }})
+    if: inputs.mode != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    concurrency:
+      group: release-auto-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ulzuhan/kaicorplabs-ci
+          path: .kaicorplabs-ci
+          persist-credentials: false
+
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.KAICORP_RELEASE_PRIVATE_KEY }}
+          permission-contents: ${{ inputs.dry_run && 'read' || 'write' }}
+          permission-pull-requests: ${{ inputs.dry_run && 'read' || 'write' }}
+
+      - name: Verify app token scope matches single repository
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          repos=$(gh api installation/repositories --jq '[.repositories[].full_name] | join(", ")')
+          test "$repos" = "$GITHUB_REPOSITORY"
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        if: inputs.mode == 'security-rebuild' && inputs.image_repo != ''
+        with:
+          version: ${{ inputs.trivy_version }}
+          cache: true
+
+      - id: cve-check
+        if: inputs.mode == 'security-rebuild' && inputs.image_repo != ''
+        env:
+          IMAGE_REPO: ${{ inputs.image_repo }}
+        run: |
+          set -euo pipefail
+          latest_tag=$(git for-each-ref 'refs/tags/v*' --sort=-v:refname --format='%(refname:short)' | head -n1 | sed 's/^v//')
+          if [[ -z "$latest_tag" ]]; then
+            echo "cve_count=0" >> "$GITHUB_OUTPUT"
+            echo "rebuild_cve_count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          trivy image --image-src remote --platform linux/arm64 --scanners vuln \
+            --severity CRITICAL,HIGH --ignore-unfixed --format json --output pub.json "${IMAGE_REPO}:${latest_tag}"
+          cve_count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' pub.json)
+          echo "cve_count=${cve_count}" >> "$GITHUB_OUTPUT"
+          if [[ "$cve_count" -eq 0 ]]; then
+            echo "rebuild_cve_count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          docker build --no-cache -t rebuild-probe:ci .
+          trivy image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --format json --output reb.json rebuild-probe:ci
+          rebuild_cve_count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' reb.json)
+          echo "rebuild_cve_count=${rebuild_cve_count}" >> "$GITHUB_OUTPUT"
+
+      - id: decide
+        env:
+          MODE: ${{ inputs.mode }}
+          CVE_COUNT: ${{ steps.cve-check.outputs.cve_count || '0' }}
+          REBUILD_CVE_COUNT: ${{ steps.cve-check.outputs.rebuild_cve_count || '1' }}
+        run: |
+          set -euo pipefail
+          args=(decide --root . --out "$RUNNER_TEMP/decision.json")
+          if [[ "$MODE" == "security-rebuild" ]]; then
+            args+=(--security-rebuild --cve-count "$CVE_COUNT" --rebuild-cve-count "$REBUILD_CVE_COUNT")
+          fi
+          python3 .kaicorplabs-ci/scripts/release-auto.py "${args[@]}"
+
+      - name: Prepare & open release PR
+        if: steps.decide.outputs.result == 'release' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+          NEXT: ${{ steps.decide.outputs.next_version }}
+        run: |
+          set -euo pipefail
+          python3 .kaicorplabs-ci/scripts/release-auto.py prepare --root . --decision "$RUNNER_TEMP/decision.json"
+          branch="release/v${NEXT}"
+          id=$(gh api "users/${SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add -A
+          git commit -m "Preparar v${NEXT}"
+          git push -u origin "$branch"
+          gh pr create --base main --head "$branch" --title "Preparar v${NEXT}" \
+            --body "Release automática generada por kaicorplabs-ci (${{ steps.decide.outputs.reason }})."
+
+  tag-release:
+    name: Tag & clean release branch
+    if: inputs.mode == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    concurrency:
+      group: release-auto-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Ulzuhan/kaicorplabs-ci
+          path: .kaicorplabs-ci
+          persist-credentials: false
+
+      - id: check
+        run: python3 .kaicorplabs-ci/scripts/release-auto.py check-tag --root . HEAD
+
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.KAICORP_RELEASE_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Tag and push
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          id=$(gh api "users/${SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
+          git tag -a "v${VERSION}" -m "Release v${VERSION}" HEAD
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "refs/tags/v${VERSION}"
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/release/v${VERSION}" || true

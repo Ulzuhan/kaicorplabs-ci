@@ -1,0 +1,297 @@
+name: Verified multi-arch OCI build & attest
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        type: string
+        required: false
+        default: .
+      dockerfile:
+        type: string
+        required: false
+        default: Dockerfile
+      version_file:
+        type: string
+        required: false
+        default: VERSION
+      test_command:
+        type: string
+        required: false
+        default: ""
+      trivy_severity:
+        type: string
+        required: false
+        default: CRITICAL,HIGH
+      rollback_label_prefix:
+        type: string
+        required: false
+        default: ""
+      rollback_image:
+        type: string
+        required: false
+        default: ""
+      migration_fingerprint_cmd:
+        type: string
+        required: false
+        default: ""
+      migration_label:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-verify:
+    name: Build, test & Trivy before push (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            slug: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            slug: arm64
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: ver
+        shell: bash
+        env:
+          VERSION_FILE: ${{ inputs.version_file }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERSION_FILE" == *.json ]]; then
+            ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$VERSION_FILE")
+          else
+            ver=$(tr -d '[:space:]' < "$VERSION_FILE")
+          fi
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_VAL" == refs/tags/v* ]] && [[ "$GITHUB_REF_VAL" != "refs/tags/v${ver}" ]]; then
+            echo "Mismatch: GITHUB_REF=$GITHUB_REF_VAL != refs/tags/v$ver" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - id: ref
+        shell: bash
+        run: echo "ref=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=ref,event=branch
+            type=sha,format=short,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+      - id: extra-labels
+        shell: bash
+        env:
+          ROLLBACK_PREFIX: ${{ inputs.rollback_label_prefix }}
+          ROLLBACK_IMAGE: ${{ inputs.rollback_image }}
+          MIGRATION_LABEL: ${{ inputs.migration_label }}
+          MIGRATION_CMD: ${{ inputs.migration_fingerprint_cmd }}
+        run: |
+          set -euo pipefail
+          {
+            echo "labels<<EOF_LABELS"
+            if [[ -n "$ROLLBACK_PREFIX" && -n "$ROLLBACK_IMAGE" ]]; then
+              echo "${ROLLBACK_PREFIX}=${ROLLBACK_IMAGE}"
+            fi
+            if [[ -n "$MIGRATION_LABEL" && -n "$MIGRATION_CMD" ]]; then
+              mig_sha=$(bash -c "$MIGRATION_CMD")
+              echo "${MIGRATION_LABEL}=${mig_sha}"
+            fi
+            echo "EOF_LABELS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build local image before registry write
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: candidate-oci:ci
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            ${{ steps.extra-labels.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.slug }}
+          cache-to: type=local,dest=/tmp/buildx-cache,mode=max
+          no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Run container verification hook
+        if: ${{ inputs.test_command != '' }}
+        env:
+          CANDIDATE_IMAGE: candidate-oci:ci
+          VERSION: ${{ steps.ver.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: bash -euo pipefail -c "${{ inputs.test_command }}"
+
+      - name: Trivy gate before push
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: candidate-oci:ci
+          severity: ${{ inputs.trivy_severity }}
+          ignore-unfixed: true
+          exit-code: '1'
+        env:
+          TRIVY_PLATFORM: ${{ matrix.platform }}
+          TRIVY_TIMEOUT: 20m
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/${{ steps.ref.outputs.ref }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            ${{ steps.extra-labels.outputs.labels }}
+          cache-from: type=local,src=/tmp/buildx-cache
+          cache-to: type=gha,mode=max,scope=${{ matrix.slug }}
+
+      - name: Export arch digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "${{ runner.temp }}/digests/${{ matrix.slug }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ matrix.slug }}
+          path: ${{ runner.temp }}/digests/${{ matrix.slug }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-attest:
+    name: Merge multi-arch index & attest
+    needs: build-verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: ref
+        run: echo "ref=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=ref,event=branch
+            type=sha,format=short,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+      - id: merge
+        env:
+          IMAGE_REF: ${{ steps.ref.outputs.ref }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${IMAGE_REF}"
+          AMD64_DIGEST=$(cat "${DIGEST_DIR}/amd64")
+          ARM64_DIGEST=$(cat "${DIGEST_DIR}/arm64")
+          CANDIDATE="${IMAGE}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx imagetools create --tag "$CANDIDATE" "${IMAGE}@${AMD64_DIGEST}" "${IMAGE}@${ARM64_DIGEST}"
+          INDEX_DIGEST=$(docker buildx imagetools inspect "$CANDIDATE" --format '{{.Manifest.Digest}}')
+          [[ "$INDEX_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-name: ghcr.io/${{ steps.ref.outputs.ref }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify attestation before tag promotion
+        if: ${{ !github.event.repository.private }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGEN: ${{ steps.ref.outputs.ref }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: |
+          gh attestation verify "oci://ghcr.io/${IMAGEN}@${DIGEST}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --source-digest "${GITHUB_SHA}" \
+            --source-ref "${GITHUB_REF}" \
+            --deny-self-hosted-runners
+
+      - name: Promote verified multi-arch index
+        env:
+          IMAGE: ghcr.io/${{ steps.ref.outputs.ref }}
+          DIGEST: ${{ steps.merge.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          tags=()
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then tags+=("$tag"); fi
+          done <<< "$TAGS"
+          test "${#tags[@]}" -gt 0
+          args=()
+          for tag in "${tags[@]}"; do args+=(--tag "$tag"); done
+          docker buildx imagetools create "${args[@]}" "${IMAGE}@${DIGEST}"

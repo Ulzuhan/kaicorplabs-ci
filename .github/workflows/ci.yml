@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate preset, scripts & SHA pinning
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate renovate preset JSON
+        run: python3 -m json.tool renovate-preset.json >/dev/null
+
+      - name: Run release-auto unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -v
+
+      - name: Verify all GitHub Actions are pinned to 40-char SHAs
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          bad = []
+          for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              for i, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
+                  m = re.match(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)", line)
+                  if not m:
+                      continue
+                  ref = m.group(1)
+                  if ref.startswith("./"):
+                      continue
+                  if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
+                      bad.append(f"{wf}:{i}: {ref}")
+          if bad:
+              print("Unpinned actions:\n" + "\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("OK: all actions pinned by 40-char SHA")
+          PY
