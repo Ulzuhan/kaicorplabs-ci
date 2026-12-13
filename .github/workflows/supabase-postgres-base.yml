@@ -1,0 +1,185 @@
+name: Base supabase/postgres endurecida
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'images/supabase-postgres/**'
+      - '.github/workflows/supabase-postgres-base.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'images/supabase-postgres/**'
+      - '.github/workflows/supabase-postgres-base.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-postgres-base-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, Nix & Trivy supabase-postgres (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            slug: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            slug: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local image before checks
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/supabase-postgres
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: supabase-postgres:ci
+          no-cache: true
+
+      # Postgres y sus extensiones viven en /nix/store. El apk upgrade no debe tocarlos:
+      # mismo binario y mismo almacén de Nix que la imagen upstream fijada en el FROM.
+      - name: Same Postgres and Nix store as upstream
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          BASE_REF=$(sed -nE 's/^FROM[[:space:]]+([^[:space:]]+@sha256:[0-9a-f]{64}).*/\1/p' images/supabase-postgres/Dockerfile)
+          [ -n "$BASE_REF" ]
+          docker pull -q --platform "$PLATFORM" "$BASE_REF" >/dev/null
+          probe='set -eu
+            bin=$(readlink -f "$(command -v postgres)")
+            case "$bin" in /nix/store/*) ;; *) echo "postgres fuera de /nix/store: $bin" >&2; exit 1 ;; esac
+            echo "binario: $bin"
+            echo "sha256 del binario: $(sha256sum "$bin" | cut -c1-64)"
+            postgres --version
+            echo "almacén de Nix: $(find /nix/store -xdev -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-64)"'
+          upstream=$(docker run --rm --platform "$PLATFORM" --entrypoint sh "$BASE_REF" -c "$probe")
+          derived=$(docker run --rm --platform "$PLATFORM" --entrypoint sh supabase-postgres:ci -c "$probe")
+          printf 'upstream:\n%s\n\nderivada:\n%s\n' "$upstream" "$derived"
+          if [ "$upstream" != "$derived" ]; then
+            echo "::error::La imagen derivada no lleva el mismo Postgres o almacén de Nix que la upstream"
+            exit 1
+          fi
+
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: supabase-postgres:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+        env:
+          TRIVY_PLATFORM: ${{ matrix.platform }}
+          TRIVY_TIMEOUT: 15m
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Sin no-cache: reutiliza la capa del apk upgrade de la build comprobada, así que se
+      # publica lo mismo que pasó las comprobaciones y Trivy, no una segunda build.
+      - id: build
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/supabase-postgres
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/ulzuhan/supabase-postgres,push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+
+      - name: Export arch digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "${{ runner.temp }}/digests/${{ matrix.slug }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: supabase-postgres-digest-${{ matrix.slug }}
+          path: ${{ runner.temp }}/digests/${{ matrix.slug }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-attest:
+    name: Merge index & attest supabase-postgres
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: supabase-postgres-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: merge
+        env:
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/ulzuhan/supabase-postgres"
+          AMD64_DIGEST=$(cat "${DIGEST_DIR}/amd64")
+          ARM64_DIGEST=$(cat "${DIGEST_DIR}/arm64")
+          CANDIDATE="${IMAGE}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx imagetools create --tag "$CANDIDATE" "${IMAGE}@${AMD64_DIGEST}" "${IMAGE}@${ARM64_DIGEST}"
+          INDEX_DIGEST=$(docker buildx imagetools inspect "$CANDIDATE" --format '{{.Manifest.Digest}}')
+          [[ "$INDEX_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/ulzuhan/supabase-postgres
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+      # La etiqueta de versión sale del FROM, así que sigue sola a Renovate. Sin «latest»:
+      # la base de la identidad se fija siempre por digest y se releva a mano.
+      - name: Promote tags
+        env:
+          DIGEST: ${{ steps.merge.outputs.digest }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/ulzuhan/supabase-postgres"
+          VERSION=$(sed -nE 's/^FROM[[:space:]]+[^[:space:]:]+:([^@[:space:]]+)@sha256:.*/\1/p' images/supabase-postgres/Dockerfile)
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){3}$ ]]
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${VERSION}" \
+            --tag "${IMAGE}:sha-${SHORT_SHA:0:7}" \
+            "${IMAGE}@${DIGEST}"
+          echo "Publicada ${IMAGE}:${VERSION} = ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
