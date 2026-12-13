@@ -47,11 +47,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Los scripts salen del mismo commit con el que el repo llama a este workflow.
+      # Sin `ref`, checkout bajaría `main` y el SHA fijado en `uses:` no fijaría nada.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: Ulzuhan/kaicorplabs-ci
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .kaicorplabs-ci
           persist-credentials: false
+
+      - name: Comprobar que kaicorplabs-ci es el commit de este workflow
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          head=$(git -C .kaicorplabs-ci rev-parse HEAD)
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ || "$head" != "$WORKFLOW_SHA" ]]; then
+            echo "::error::kaicorplabs-ci está en ${head}, pero este workflow es del commit '${WORKFLOW_SHA}'."
+            exit 1
+          fi
 
       - id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -149,11 +163,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Los scripts salen del mismo commit con el que el repo llama a este workflow.
+      # Sin `ref`, checkout bajaría `main` y el SHA fijado en `uses:` no fijaría nada.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: Ulzuhan/kaicorplabs-ci
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .kaicorplabs-ci
           persist-credentials: false
+
+      - name: Comprobar que kaicorplabs-ci es el commit de este workflow
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          head=$(git -C .kaicorplabs-ci rev-parse HEAD)
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ || "$head" != "$WORKFLOW_SHA" ]]; then
+            echo "::error::kaicorplabs-ci está en ${head}, pero este workflow es del commit '${WORKFLOW_SHA}'."
+            exit 1
+          fi
 
       - id: check
         run: python3 .kaicorplabs-ci/scripts/release-auto.py check-tag --root . HEAD

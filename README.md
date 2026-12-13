@@ -11,4 +11,4 @@ Workflows reutilizables, presets de Renovate e imagen derivada endurecida (`ngin
 
 ## Regla de consumo
 
-Los repositorios consumidores fijan siempre los workflows de `Ulzuhan/kaicorplabs-ci` mediante SHA completo de commit (`@<40-hex>`), nunca por `@main`.
+Los repositorios consumidores fijan siempre los workflows de `Ulzuhan/kaicorplabs-ci` mediante SHA completo de commit (`@<40-hex>`), nunca por `@main`. `release-auto.yml` baja sus scripts de ese mismo commit (`job.workflow_sha`) y falla si no coinciden, así que fijar el SHA fija también el código que decide y prepara la release.
