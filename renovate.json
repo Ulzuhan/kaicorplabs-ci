@@ -1,0 +1,15 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "local>Ulzuhan/kaicorplabs-ci:renovate-preset"
+  ],
+  "packageRules": [
+    {
+      "description": "La base de la identidad no salta de major desde un bot: un supabase/postgres 17→18 exige migración planificada (dump/restore o pg_upgrade), no un merge. Misma regla que en kaicorplabs-infra.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["supabase/postgres", "docker.io/supabase/postgres"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
+}
