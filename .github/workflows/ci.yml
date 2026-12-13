@@ -18,7 +18,9 @@ jobs:
           persist-credentials: false
 
       - name: Validate renovate preset JSON
-        run: python3 -m json.tool renovate-preset.json >/dev/null
+        run: |
+          python3 -m json.tool renovate-preset.json >/dev/null
+          python3 -m json.tool renovate.json >/dev/null
 
       - name: Verify all GitHub Actions are pinned to 40-char SHAs
         run: |

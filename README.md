@@ -1,6 +1,6 @@
 # kaicorplabs-ci
 
-Preset de Renovate e imagen derivada endurecida (`nginx-alpine-slim`) para los repositorios de KaiCorp Labs.
+Preset de Renovate e imágenes derivadas endurecidas (`nginx-alpine-slim` y `supabase-postgres`) para los repositorios de KaiCorp Labs.
 
 ## Contenido
 
@@ -11,6 +11,13 @@ Preset de Renovate e imagen derivada endurecida (`nginx-alpine-slim`) para los r
   - agrupación de menores y parches;
   - mantenimiento semanal de lockfiles.
 - **`images/nginx-alpine-slim/Dockerfile` + `.github/workflows/nginx-base.yml`**: imagen mínima `ghcr.io/ulzuhan/nginx-alpine-slim` con `apk upgrade --no-cache`, escaneo Trivy previo al push y reconstrucción semanal automática.
+- **`images/supabase-postgres/Dockerfile` + `.github/workflows/supabase-postgres-base.yml`**: la base de la identidad, `ghcr.io/ulzuhan/supabase-postgres`.
+  - `FROM` el digest de `supabase/postgres` que corre, más `apk upgrade --no-cache`: quita las CVE de Alpine (OpenSSL 3.5, busybox) que upstream no arregla.
+  - Postgres y sus extensiones vienen de Nix, no de `apk`. El workflow comprueba que el binario y el almacén de Nix son idénticos a los de upstream; si no, falla.
+  - Trivy es la puerta en amd64 y arm64 (también en los PR). Publica índice con atestación y las etiquetas `<versión del FROM>` y `sha-<commit>`, sin `latest`.
+  - Se reconstruye los lunes a las 05:00 UTC. Una reconstrucción no llega sola a producción: la identidad se fija por digest y se releva a mano.
+  - **Trivy no ve el almacén de Nix.** Las CVE del propio Postgres o de su OpenSSL 3.6 solo llegan subiendo la versión de upstream (Renovate).
+- **`renovate.json`**: este repo usa su propio preset, y la base de la identidad no salta de major desde un bot. Solo actúa si la app de Renovate tiene acceso a este repositorio.
 
 ## Releases automáticas: en cada servicio, no aquí
 
