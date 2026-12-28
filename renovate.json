@@ -7,7 +7,7 @@
     {
       "description": "La base de la identidad no salta de major desde un bot: un supabase/postgres 17→18 exige migración planificada (dump/restore o pg_upgrade), no un merge.",
       "matchDatasources": ["docker"],
-      "matchPackageNames": ["supabase/postgres", "docker.io/supabase/postgres"],
+      "matchPackageNames": ["supabase/postgres", "docker.io/supabase/postgres", "supabase/gotrue", "docker.io/supabase/gotrue"],
       "matchUpdateTypes": ["major"],
       "enabled": false
     }
